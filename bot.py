@@ -44,9 +44,9 @@ TRANCHES = [
 ]
 TAKE_PROFIT_EQUITY = 100180.0
 STOP_EQUITY = 99650.0
-START_AT = "2026-12-21T22:30:00Z"   # enter once submitted (tag needs commit)
+START_AT = "2026-12-21T21:15:00Z"   # race open; bot launches after submit
 FLATTEN_AT = "2026-12-22T20:30:00Z"  # 45 min before 21:15Z deadline
-POLL_SEC = 60
+POLL_SEC = 45
 
 
 def log(msg: str) -> None:
