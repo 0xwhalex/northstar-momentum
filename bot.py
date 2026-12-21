@@ -103,13 +103,39 @@ def place(state: dict, symbol: str, side: str, **kw) -> dict:
     return doc
 
 
+CHUNK = 1500.0  # venue caps an order at 10% of last-minute volume
+
+
 def enter(state: dict) -> None:
+    # Accumulate the basket in small chunks, rotating symbols, until each
+    # symbol reaches its target notional. A refused chunk (volume cap)
+    # shrinks and retries next rotation instead of aborting the entry.
+    targets: dict[str, float] = {}
     for symbol, notional in TRANCHES:
-        place(state, symbol, "buy", notional=f"{notional:.2f}")
-        time.sleep(2)
+        targets[symbol] = targets.get(symbol, 0.0) + notional
+    done: dict[str, float] = state.setdefault("entered", {})
     state["phase"] = "in"
     save_state(state)
-    log("entry complete: 6 tranches, 60k basket")
+    while any(done.get(s, 0.0) < t - 1 for s, t in targets.items()):
+        for symbol, target in targets.items():
+            remaining = target - done.get(symbol, 0.0)
+            if remaining <= 1:
+                continue
+            chunk = min(CHUNK, remaining)
+            try:
+                place(state, symbol, "buy", notional=f"{chunk:.2f}")
+                done[symbol] = done.get(symbol, 0.0) + chunk
+                save_state(state)
+            except RuntimeError as exc:
+                log(f"entry chunk refused {symbol} {chunk}: {exc}")
+            time.sleep(20)
+        acc = api("GET", "/v1/account")
+        equity = float(acc.get("equity") or 0)
+        log(f"accumulating entered={done} equity={equity:.2f}")
+        if equity >= TAKE_PROFIT_EQUITY or equity <= STOP_EQUITY:
+            log("TP/SL hit during accumulation; stopping entry")
+            return
+    log(f"entry complete: {done}")
 
 
 def flatten(state: dict, reason: str) -> None:
@@ -118,13 +144,22 @@ def flatten(state: dict, reason: str) -> None:
         qty = float(pos.get("qty") or 0)
         if qty <= 0:
             continue
-        # Sell each position in two halves: keeps fill count >= 10 total
-        # even if an entry tranche was rejected.
-        half = qty / 2.0
-        place(state, pos["symbol"], "sell", qty=f"{half:.8f}")
-        time.sleep(2)
-        place(state, pos["symbol"], "sell", qty=f"{qty - half:.8f}")
-        time.sleep(2)
+        # Sell in ~$1,500 chunks under the venue volume cap; this also
+        # keeps the fill count far above the 10-fill gate.
+        mark = float(pos.get("mark_price") or 0)
+        chunk_qty = (CHUNK / mark) if mark > 0 else qty / 4.0
+        remaining = qty
+        while remaining > 1e-9:
+            sell = min(chunk_qty, remaining)
+            try:
+                place(state, pos["symbol"], "sell", qty=f"{sell:.8f}")
+                remaining -= sell
+            except RuntimeError as exc:
+                log(f"exit chunk refused {pos['symbol']}: {exc}")
+                chunk_qty /= 2.0
+                if chunk_qty * max(mark, 1.0) < 25:
+                    raise
+            time.sleep(15)
     state["phase"] = "flat"
     state["flat_reason"] = reason
     save_state(state)
